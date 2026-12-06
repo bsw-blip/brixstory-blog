@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         브릭스토리 데일리 블로그 초안
 // @namespace    brickstory.bandblog
-// @version      0.10.2
-// @description  수령일을 고르면 그날 수령하는 밴드 공구 품목을 모아, 품목별 사진+간단 소개(가격 제외) 블로그 초안을 Claude로 만듭니다. 발행은 직접.
+// @version      0.11.0
+// @description  수령일을 고르면 그날 수령하는 밴드 공구 품목을 모아, 품목별 사진+간단 소개(가격 제외) 블로그 초안을 자동으로 만듭니다(AI 없이, 무료). 발행은 직접.
 // @match        https://band.us/*
 // @match        https://www.band.us/*
 // @match        https://blog.naver.com/*
@@ -13,7 +13,6 @@
 // @grant        GM_download
 // @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
-// @connect      api.anthropic.com
 // @connect      pstatic.net
 // @connect      *
 // @run-at       document-start
@@ -32,15 +31,13 @@
    *    값 이름은 모두 blog_ 로 시작해서 밴드봇 설정과 섞이지 않음
    * ================================================================== */
   const DEFAULTS = {
-    apiKey: '',
-    model: 'claude-opus-5-5',
-    effort: 'medium',
     storeName: '브릭스토리',
     photosPerItem: 1,
     scanScrolls: 120,
     headerText: '',
     closingText: '매일 다양한 품목들이 올라와요 😊\n자세한 주문이나 내용은 브릭스토리 밴드에서 확인해주세요!\n👉 https://band.us/band/102781182\n(네이버 밴드에서 \'브릭스토리\'를 검색하셔도 돼요)',
-    extraRules: '',
+    introText: '안녕하세요, {매장}예요 😊\n{날짜} 수령하는 품목들을 소개해 드릴게요!',  // {매장} {날짜} 사용 가능
+    hashtagText: '브릭스토리 공동구매 공구 오늘의품목 데일리',  // 기본 해시태그 (품목 이름은 자동 추가)
     titleFormat: '{월}월 {일}일 브릭스토리 일상',  // {월} {일} {요일} 사용 가능
   };
   const P = 'blog_';
@@ -49,18 +46,9 @@
   const save = (k, v) => { cfg[k] = v; GM_setValue(P + k, v); };
   // 예전 기본 마무리 문구를 그대로 쓰고 있었다면 새 기본 문구로 바꿈
   if (/^이런 것들이 올라와요/.test(cfg.closingText || '')) save('closingText', DEFAULTS.closingText);
-  // API 키는 탬퍼몽키 저장소에만 보관(밴드 사이트의 다른 코드가 못 읽음).
-  // 비어 있으면 밴드봇이 같은 브라우저에 남긴 Claude 키(sk-ant-…)가 있는지 한 번 찾아봄
-  (function recoverKey() {
-    try { localStorage.removeItem('bbd_claude_key'); } catch (e) { /* 이전 버전 백업 정리 */ }
-    if (cfg.apiKey) return;
-    try {
-      for (let i = 0; i < localStorage.length; i++) {
-        const m = /sk-ant-[A-Za-z0-9_\-]{20,}/.exec(localStorage.getItem(localStorage.key(i)) || '');
-        if (m) { cfg.apiKey = m[0]; GM_setValue(P + 'apiKey', m[0]); break; }
-      }
-    } catch (e) { /* 무시 */ }
-  })();
+  // AI(Claude)는 더 이상 쓰지 않음. 예전에 저장된 키는 지움
+  try { localStorage.removeItem('bbd_claude_key'); } catch (e) { /* 무시 */ }
+  ['apiKey', 'model', 'effort', 'extraRules'].forEach((k) => { try { GM_setValue(P + k, ''); } catch (e) { /* 무시 */ } });
   const getBasket = () => GM_getValue(P + 'basket', []);
   const setBasket = (b) => GM_setValue(P + 'basket', b);
 
@@ -427,78 +415,60 @@
   const fmtDate = (d) => `${d.getMonth() + 1}월 ${d.getDate()}일(${WEEK[d.getDay()]})`;
 
   /* ==================================================================
-   * 4. Claude 호출
+   * 4. 초안 만들기 (AI 없이 규칙으로 정리 — 무료)
+   *    글마다: 첫 줄 = 품목 이름, 그다음 설명 몇 줄 (가격·주문·계좌·마감·수령일 줄은 뺌)
    * ================================================================== */
-  const SCHEMA = {
-    type: 'object', additionalProperties: false,
-    required: ['titles', 'intro', 'items', 'hashtags', 'check_points'],
-    properties: {
-      titles: { type: 'array', items: { type: 'string' } },
-      intro: { type: 'string' },
-      items: {
-        type: 'array',
-        items: {
-          type: 'object', additionalProperties: false, required: ['index', 'is_product', 'name', 'description'],
-          properties: { index: { type: 'integer' }, is_product: { type: 'boolean' }, name: { type: 'string' }, description: { type: 'string' } },
-        },
-      },
-      hashtags: { type: 'array', items: { type: 'string' } },
-      check_points: { type: 'array', items: { type: 'string' } },
-    },
-  };
+  const EMOJI_RE = /[\p{Extended_Pictographic}️‍⃣]/gu;
+  const DECOR_RE = /[✔✓☑✅❤♥♡★☆◆◇■□●○◎▶▷►▲△▼▽※→←↑↓➡⬇✨🔥〰~＊*#=_|·•…ㅡ─━-]+/g;
+  const cleanLine = (l) => l.replace(EMOJI_RE, ' ').replace(DECOR_RE, ' ')
+    .replace(/^[^\p{L}\p{N}(\[【「『]+/u, '').replace(/[^\p{L}\p{N})\]】」』%!?.]+$/u, '')
+    .replace(/\s+/g, ' ').trim();
+  // 설명에서 빼는 줄: 돈·주문·수령일·마감·연락 관련
+  const SKIP_RE = new RegExp([
+    '\\d[\\d,]*\\s*원', '₩', '만\\s*원', '가격', '판매가', '할인', '정상가', '공구가', '특가', '택배비', '배송비',
+    '주문', '댓글', '계좌', '입금', '예금주', '은행', '농협', '국민', '신한', '카카오뱅크', '마감', '선착순', '한정', '수량',
+    '수령', '픽업', '도착', '입고', '예약', '문의', '전화', '010', '카톡', '오픈채팅', '현장', '결제', '카드',
+    '\\d{1,2}\\s*월\\s*\\d{1,2}\\s*일', '\\d{1,2}\\s*일\\s*[(（]', '\\d{1,2}\\s*일\\s*[월화수목금토일]요일', '오전|오후|\\d{1,2}\\s*시',
+    'https?://', 'band\\.us', '읽었습니다', '공지', '안내',
+  ].join('|'));
 
-  function buildPrompt(dateLabel, posts) {
-    const system = [
-      `너는 "${cfg.storeName}" 매장의 네이버 블로그 글을 쓰는 담당자야. ${cfg.storeName}는 네이버 밴드로 과일·밀키트·식품·생활용품 등을 공동구매(공구)로 판매하고, 정해진 날짜에 매장에서 수령하는 곳이야.`,
-      `오늘 쓸 글은 매장 일상 소개 글로, "${dateLabel}에 수령하는 품목들"을 블로그 이웃에게 가볍게 보여주는 데일리 글이다.`,
-      '',
-      '규칙:',
-      '- 가격, 할인가, 금액, 계좌, 주문 마감 시간 등 돈·주문 관련 정보는 절대 쓰지 말 것.',
-      '- 각 품목은 이름(name)과 2~3문장 짧은 소개(description). 원문에 있는 산지·구성·특징·용량만 활용하고 없는 사실은 만들지 말 것. 친근한 해요체, 이모지는 품목당 0~1개.',
-      '- items는 입력 글 순서(index)를 그대로 따르고 모든 글을 하나씩 포함. 한 글에 여러 품목이 있으면 name에 묶어서 표현.',
-      '- is_product: 상품 하나를 판매·소개하는 공구 글이면 true. 공지, 재공지, 수령·입고 안내, 여러 상품을 다시 알리는 목록 글이면 false (이미 각 상품 글이 따로 있음).',
-      `- intro는 2~3문장: ${dateLabel} 수령 품목을 소개한다는 가벼운 인사.`,
-      `- titles는 3개, 30자 이내, "${dateLabel}"과 대표 품목명을 넣어 검색에 걸리게.`,
-      '- 마무리 문구는 프로그램이 붙이니 쓰지 말 것.',
-      '- hashtags는 # 없이 8~12개 (매장명, 품목명, 공구 관련).',
-      '- check_points: 품목명이 애매하거나 수령일이 이 날짜가 아닌 것 같은 글이 있으면 적기. 없으면 빈 배열.',
-      cfg.extraRules ? `- 추가 지시: ${cfg.extraRules}` : '',
-    ].filter(Boolean).join('\n');
-    const user = posts.map((p, i) => `<post index="${i + 1}">\n${p.text.slice(0, 3000)}\n</post>`).join('\n\n');
-    return { system, user };
+  function pickName(lines) {
+    for (const l of lines) {
+      if (/마감/.test(l) && cleanLine(l.replace(/마감\s*(되었습니다|됐습니다|완료)?/g, '')).length < 2) continue;
+      const c = cleanLine(l.replace(/[❌✖️]/g, '').replace(/마감\s*되었습니다/g, ''));
+      if (c.length < 2) continue;
+      if (/^(재\s*)?공지|^\d{1,2}\s*일\s*[(（]|^\d{1,2}\s*월\s*\d{1,2}\s*일|수령\s*(일|날)?$/.test(c)) continue;
+      return { name: c.replace(/\d[\d,]*\s*원.*$/, '').trim().slice(0, 40) || c.slice(0, 40), line: l };
+    }
+    return { name: '', line: null };
   }
 
-  function callClaude(dateLabel, posts) {
-    const { system, user } = buildPrompt(dateLabel, posts);
-    const body = {
-      model: cfg.model, max_tokens: 16000, system,
-      messages: [{ role: 'user', content: user }],
-      output_config: { effort: cfg.effort, format: { type: 'json_schema', schema: SCHEMA } },
-      fallbacks: 'default', // 드물게 거절되면 서버가 다른 모델로 재시도
-    };
-    return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        method: 'POST', url: 'https://api.anthropic.com/v1/messages',
-        headers: {
-          'content-type': 'application/json', 'x-api-key': cfg.apiKey,
-          'anthropic-version': '2026-10-21', 'anthropic-beta': 'server-side-fallback-2026-07-01',
-          'anthropic-dangerous-direct-browser-access': 'true',
-        },
-        data: JSON.stringify(body), timeout: 300000,
-        onload: (r) => {
-          let json;
-          try { json = JSON.parse(r.responseText); } catch (e) { return reject(new Error('응답 해석 실패: ' + r.responseText.slice(0, 300))); }
-          if (r.status !== 200) return reject(new Error(`API 오류 ${r.status}: ${(json.error && json.error.message) || ''}`));
-          if (json.stop_reason === 'refusal') return reject(new Error('Claude가 작성을 거절했습니다. 원문을 확인해주세요.'));
-          if (json.stop_reason === 'max_tokens') return reject(new Error('응답이 잘렸습니다. 품목 수를 줄여 다시 시도해주세요.'));
-          const t = (json.content || []).find((b) => b.type === 'text');
-          if (!t) return reject(new Error('응답에 본문이 없습니다.'));
-          try { resolve(JSON.parse(t.text)); } catch (e) { reject(new Error('JSON 해석 실패')); }
-        },
-        onerror: () => reject(new Error('네트워크 오류 (탬퍼몽키에서 api.anthropic.com 접속 허용 필요)')),
-        ontimeout: () => reject(new Error('시간 초과')),
-      });
+  function localItem(p, i) {
+    const lines = p.text.split('\n').map((l) => l.trim()).filter(Boolean);
+    const { name, line } = pickName(lines);
+    const desc = [];
+    const startAt = line ? lines.indexOf(line) + 1 : 0;
+    for (let k = startAt; k < lines.length && desc.length < 3; k++) {
+      const raw = lines[k];
+      if (SKIP_RE.test(raw)) continue;
+      const c = cleanLine(raw);
+      if (c.length < 4 || c === name) continue;
+      if (/^#/.test(raw.trim())) continue;
+      desc.push(c.length > 80 ? c.slice(0, 78) + '…' : c);
+    }
+    return { index: i + 1, is_product: !isInfoPost(p.text), name: name || `품목 ${i + 1}`, description: desc.join('\n'), noName: !name };
+  }
+
+  function buildLocalDraft(dateLabel, posts) {
+    const items = posts.map(localItem);
+    const tags = (cfg.hashtagText || '').split(/[\s,#]+/).filter(Boolean);
+    items.filter((it) => it.is_product && !it.noName).forEach((it) => {
+      const w = it.name.replace(/[()[\]【】]/g, ' ').split(/\s+/).reverse().find((x) => /^\p{L}{2,10}$/u.test(x));
+      if (w && !tags.includes(w) && tags.length < 14) tags.push(w);
     });
+    const intro = (cfg.introText || DEFAULTS.introText).replace(/\{매장\}/g, cfg.storeName).replace(/\{날짜\}/g, dateLabel);
+    const check = items.filter((it) => it.noName).map((it) => `${it.index}번 글은 품목 이름을 못 찾았어요. 직접 고쳐주세요.`);
+    return { titles: [], intro, items, hashtags: tags, check_points: check };
   }
 
   /* ==================================================================
@@ -673,16 +643,14 @@
     };
     openPanel('데일리 블로그 설정', el('div', {},
       el('div', { class: 'status', text: '입력하면 바로 저장돼요. 한 번 넣으면 다시 물어보지 않아요.' }, saved),
-      field('apiKey', 'Claude API 키 (밴드봇과 같은 키, 이 브라우저에만 저장)', 'password'),
       field('storeName', '매장 이름'),
       field('titleFormat', '제목 형식 ({월} {일} {요일}이 날짜로 바뀜. 예: {월}월 {일}일 브릭스토리 상품)'),
       field('photosPerItem', '품목당 사진 수 (기본값)', 'select', { 1: '1장', 2: '2장', 3: '3장', 0: '사진 없음' }),
       field('headerText', '머리말 (비워두면 생략)', 'textarea'),
       field('closingText', '마무리 고정 문구', 'textarea'),
-      field('extraRules', '추가 지시사항 (예: 이모지 조금만)', 'textarea'),
+      field('introText', '첫 인사 ({매장} {날짜}가 바뀜)', 'textarea'),
+      field('hashtagText', '기본 해시태그 (띄어쓰기로 구분, 품목 이름은 자동 추가)'),
       field('scanScrolls', '피드 검색 시 스크롤 횟수 (글을 못 찾으면 늘리기)'),
-      field('model', '모델'),
-      field('effort', '생각 깊이', 'select', { low: '빠르게 (low)', medium: '보통 (medium)', high: '꼼꼼하게 (high)' }),
       el('div', { class: 'row', style: 'margin-top:16px' }, el('button', { class: 'b p', text: '저장하고 닫기', onclick: () => {
         Object.entries(f).forEach(([k, inp]) => save(k, ['photosPerItem', 'scanScrolls'].includes(k) ? Number(inp.value) || 0 : inp.value));
         closePanel();
@@ -832,14 +800,9 @@
     if (opts.resumeScan) { status.textContent = '새로고침돼서 이어서 찾는 중…'; setTimeout(scan, 2500); }
   }
 
-  async function generate(dateLabel, posts) {
-    if (!cfg.apiKey) { alert('먼저 설정에서 Claude API 키를 입력해주세요.'); showSettings(); return; }
-    const status = el('div', { class: 'status', text: `Claude가 ${dateLabel} 품목 ${posts.length}개로 초안을 쓰는 중…` });
-    openPanel('데일리 블로그 초안', status);
-    setState({ view: 'generating', dateLabel, posts });
-    let draft;
-    try { draft = await callClaude(dateLabel, posts); } catch (e) { status.textContent = '실패: ' + e.message; return; }
-    renderDraft(draft, posts, dateLabel);
+  function generate(dateLabel, posts) {
+    // AI 없이 바로 정리 (비용 없음, 기다릴 필요 없음)
+    renderDraft(buildLocalDraft(dateLabel, posts), posts, dateLabel);
   }
 
   function renderDraft(draft, posts, dateLabel, savedText) {
@@ -1310,7 +1273,7 @@
     const st = getState();
     if (!st.view || !st.savedAt || Date.now() - st.savedAt > 30 * 60000) return;
     if (st.view === 'collector') showCollector({ resumeScan: !!(st.scanning && Date.now() - st.scanning.at < 15 * 60000) });
-    else if (st.view === 'generating' && st.posts && cfg.apiKey) generate(st.dateLabel, st.posts);
+    else if (st.view === 'generating' && st.posts) generate(st.dateLabel, st.posts);
     else if (st.view === 'generating') showCollector();
     else if (st.view === 'draft' && st.draft) renderDraft(st.draft, st.posts, st.dateLabel, st.text);
   }
