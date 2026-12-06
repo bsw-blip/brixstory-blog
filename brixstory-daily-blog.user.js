@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         브릭스토리 데일리 블로그 초안
 // @namespace    brickstory.bandblog
-// @version      0.10.1
+// @version      0.10.2
 // @description  수령일을 고르면 그날 수령하는 밴드 공구 품목을 모아, 품목별 사진+간단 소개(가격 제외) 블로그 초안을 Claude로 만듭니다. 발행은 직접.
 // @match        https://band.us/*
 // @match        https://www.band.us/*
@@ -1099,14 +1099,42 @@
   }
 
   // ---- 빠른 모드: 본문 한 번 붙여넣기 + 사진 자동 채우기 ----
-  const markerText = (n) => `[사진 ${String(n).padStart(2, '0')}]`;
+  const markerText = (n) => `[사진${String(n).padStart(2, '0')}]`;
   function fullBodyHtml(pkg) {
     let n = 0;
     return pkg.blocks.map((b) => (b.type === 'photo' ? `<p>${markerText(++n)}</p>` : linesToHtml(b.lines))).join('');
   }
+  // 에디터가 붙여넣은 글을 문단 합치기·공백 바꾸기 등으로 바꿔도 찾을 수 있게, 글자 단위로 찾음
   function findMarker(n) {
-    const t = markerText(n);
-    return Array.from(document.querySelectorAll('.se-main-container .se-text-paragraph')).find((p) => (p.textContent || '').replace(/​/g, '').trim() === t);
+    const want = markerText(n);
+    const root = document.querySelector('.se-main-container') || document.body;
+    const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = tw.nextNode())) {
+      if (node.parentElement && node.parentElement.closest('#bbd-blogbox')) continue;
+      const raw = node.nodeValue || '';
+      // 공백·보이지 않는 문자 무시하고 비교
+      const map = []; let norm = '';
+      for (let i = 0; i < raw.length; i++) { const c = raw[i]; if (/[\s ​﻿]/.test(c)) continue; map.push(i); norm += c; }
+      const k = norm.indexOf(want);
+      if (k >= 0) return { node, start: map[k], end: map[k + want.length - 1] + 1, para: node.parentElement.closest('.se-text-paragraph, p') || node.parentElement };
+    }
+    return null;
+  }
+  function markerHint() {
+    const t = ((document.querySelector('.se-main-container') || document.body).textContent || '');
+    const m = /.{0,6}사진.{0,8}/.exec(t);
+    return m ? `에디터 안 글자: "${m[0]}"` : '에디터 본문에서 "사진" 글자를 못 찾음';
+  }
+  function selectMarker(mk, whole) {
+    const r = document.createRange();
+    r.setStart(mk.node, whole ? mk.start : mk.end); r.setEnd(mk.node, mk.end);
+    const rect = (mk.para || mk.node.parentElement).getBoundingClientRect();
+    const opt = { bubbles: true, cancelable: true, clientX: rect.left + 5, clientY: rect.top + rect.height / 2, view: window };
+    mk.para.dispatchEvent(new MouseEvent('mousedown', opt));
+    const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    mk.para.dispatchEvent(new MouseEvent('mouseup', opt));
+    document.dispatchEvent(new Event('selectionchange'));
   }
   function clickSelect(node, selectAll) {
     const r0 = node.getBoundingClientRect();
@@ -1125,16 +1153,18 @@
   async function autoFillPhotos(pkg, files, msg, onDone) {
     const imgs = pkg.blocks.filter((b) => b.type === 'photo').map((b) => b.img);
     pkg.done = pkg.done || [];
-    for (let i = 0; i < imgs.length; i++) {
+    const misplaced = [];
+    // 뒤에서부터 채움: 에디터가 여러 줄을 한 문단으로 합쳐도 사진 순서가 뒤집히지 않게
+    for (let i = imgs.length - 1; i >= 0; i--) {
       const n = i + 1;
       if (pkg.done.includes(n)) continue;
       const f = files.get(imgs[i].url);
       if (!f) { msg.textContent = `${n}번 사진을 아직 못 받았어요. 잠시 후 다시 눌러주세요.`; return false; }
-      const para = findMarker(n);
-      if (!para) { msg.textContent = `본문에서 ${markerText(n)} 표시를 못 찾았어요. ② 본문 전체를 먼저 붙여넣어 주세요.`; return false; }
-      if (para.scrollIntoView) para.scrollIntoView({ block: 'center' });
-      clickSelect(para, false); await sleepMs(300);
-      const comp = para.closest('.se-component');
+      const mk = findMarker(n);
+      if (!mk) { msg.textContent = `본문에서 ${markerText(n)} 표시를 못 찾았어요. ② 본문 전체를 먼저 붙여넣어 주세요.\n(${markerHint()})`; return false; }
+      if (mk.para.scrollIntoView) mk.para.scrollIntoView({ block: 'center' });
+      selectMarker(mk, false); await sleepMs(300);
+      const comp = mk.para.closest('.se-component');
       const before = editorImgCount();
       msg.textContent = `사진 넣는 중… ${n}/${imgs.length}`;
       const r = await uploadViaEditor([f]);
@@ -1142,14 +1172,14 @@
       for (let w = 0; w < 40 && editorImgCount() <= before; w++) await sleepMs(500);
       if (editorImgCount() <= before) { msg.textContent = `${n}번 사진이 안 올라갔어요. 다시 누르면 여기서부터 이어서 해요.`; return false; }
       await sleepMs(400);
-      if (!imageNear(comp)) { msg.textContent = `${n}번 사진이 표시 자리가 아닌 곳에 들어갔어요. 그 사진을 지우고 "한 단계씩" 모드를 써주세요.`; return false; }
+      if (!imageNear(comp)) misplaced.push(n);
       // 표시 글자 지우기 (안 지워지면 마지막에 안내)
-      const p2 = findMarker(n);
-      if (p2) { clickSelect(p2, true); try { document.execCommand('delete'); } catch (e) { /* 무시 */ } await sleepMs(150); }
+      const m2 = findMarker(n);
+      if (m2) { selectMarker(m2, true); try { document.execCommand('delete'); } catch (e) { /* 무시 */ } await sleepMs(150); }
       pkg.done.push(n); GM_setValue(P + 'outbox', pkg);
     }
     const left = imgs.map((_, i) => i + 1).filter((n) => findMarker(n)).length;
-    msg.textContent = `✓ 사진 ${imgs.length}장 모두 넣었어요.` + (left ? `\n본문에 남은 [사진 NN] 표시 ${left}개는 지워주세요.` : '') + '\n확인 후 "발행"을 누르세요.';
+    msg.textContent = `✓ 사진 ${imgs.length}장 모두 넣었어요.` + (left ? `\n본문에 남은 [사진NN] 표시 ${left}개는 지워주세요.` : '') + (misplaced.length ? `\n${misplaced.join(', ')}번 사진은 위치를 한 번 확인해 주세요.` : '') + '\n확인 후 "발행"을 누르세요.';
     if (onDone) onDone();
     return true;
   }
