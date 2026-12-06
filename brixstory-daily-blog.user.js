@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         브릭스토리 데일리 블로그 초안
 // @namespace    brickstory.bandblog
-// @version      0.11.0
+// @version      0.11.1
 // @description  수령일을 고르면 그날 수령하는 밴드 공구 품목을 모아, 품목별 사진+간단 소개(가격 제외) 블로그 초안을 자동으로 만듭니다(AI 없이, 무료). 발행은 직접.
 // @match        https://band.us/*
 // @match        https://www.band.us/*
@@ -865,10 +865,24 @@
   }
 
   const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+  // 탬퍼몽키 안에서 window/MouseEvent가 페이지 것과 달라 오류가 나므로, 대상 문서의 MouseEvent로 만들고 실패해도 멈추지 않음
+  function fireMouse(node, type, opt) {
+    const o = Object.assign({ bubbles: true, cancelable: true }, opt || {});
+    delete o.view;
+    try {
+      const W = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+      node.dispatchEvent(new W.MouseEvent(type, o));
+    } catch (e) {
+      try { node.dispatchEvent(new MouseEvent(type, o)); } catch (e2) { /* 클릭 흉내는 없어도 선택은 됨 */ }
+    }
+  }
+  function fireEvent(target, type) {
+    try { target.dispatchEvent(new Event(type, { bubbles: true })); } catch (e) { /* 무시 */ }
+  }
   function placeCaretAtEnd(node) {
-    node.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-    node.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-    node.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    fireMouse(node, 'mousedown', { bubbles: true });
+    fireMouse(node, 'mouseup', { bubbles: true });
+    fireMouse(node, 'click', { bubbles: true });
     const ce = node.closest('[contenteditable="true"]');
     if (ce) ce.focus();
     const r = document.createRange(); r.selectNodeContents(node); r.collapse(false);
@@ -1093,21 +1107,21 @@
     const r = document.createRange();
     r.setStart(mk.node, whole ? mk.start : mk.end); r.setEnd(mk.node, mk.end);
     const rect = (mk.para || mk.node.parentElement).getBoundingClientRect();
-    const opt = { bubbles: true, cancelable: true, clientX: rect.left + 5, clientY: rect.top + rect.height / 2, view: window };
-    mk.para.dispatchEvent(new MouseEvent('mousedown', opt));
+    const opt = { bubbles: true, cancelable: true, clientX: rect.left + 5, clientY: rect.top + rect.height / 2 };
+    fireMouse(mk.para, 'mousedown', opt);
     const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
-    mk.para.dispatchEvent(new MouseEvent('mouseup', opt));
-    document.dispatchEvent(new Event('selectionchange'));
+    fireMouse(mk.para, 'mouseup', opt);
+    fireEvent(document, 'selectionchange');
   }
   function clickSelect(node, selectAll) {
     const r0 = node.getBoundingClientRect();
-    const opt = { bubbles: true, cancelable: true, clientX: r0.left + Math.min(r0.width - 2, 40), clientY: r0.top + r0.height / 2, view: window };
-    node.dispatchEvent(new MouseEvent('mousedown', opt));
+    const opt = { bubbles: true, cancelable: true, clientX: r0.left + Math.min(r0.width - 2, 40), clientY: r0.top + r0.height / 2 };
+    fireMouse(node, 'mousedown', opt);
     const r = document.createRange(); r.selectNodeContents(node); if (!selectAll) r.collapse(false);
     const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
-    node.dispatchEvent(new MouseEvent('mouseup', opt));
-    node.dispatchEvent(new MouseEvent('click', opt));
-    document.dispatchEvent(new Event('selectionchange'));
+    fireMouse(node, 'mouseup', opt);
+    fireMouse(node, 'click', opt);
+    fireEvent(document, 'selectionchange');
   }
   const imageNear = (comp) => {
     const isImg = (e) => e && (e.matches('.se-component.se-image') || e.querySelector && e.querySelector('.se-image-resource'));
