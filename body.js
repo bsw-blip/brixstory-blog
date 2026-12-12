@@ -2,7 +2,7 @@
 // ---- 정보 ----
 // @name         브릭스토리 데일리 블로그 초안
 // @namespace    brickstory.bandblog
-// @version      0.12.1
+// @version      0.12.2
 // @description  수령일을 고르면 그날 수령하는 밴드 공구 품목을 모아, 품목별 사진+간단 소개(가격 제외) 블로그 초안을 자동으로 만듭니다(AI 없이, 무료). 발행은 직접.
 // @match        https://band.us/*
 // @match        https://www.band.us/*
@@ -64,6 +64,7 @@
   const rawSamples = [];        // 진단용
   const netLog = [];            // 진단용: 밴드 서버 응답 주소(값 없이)와 그 안에서 찾은 글 수
   let lastIngestCount = 0;
+  let scanRunning = false;     // 글 찾기 진행 중 (밴드봇에 '작업 중' 알림용)
   const logNet = (url, kind, ct, len) => {
     try { const u = new URL(url, location.href); netLog.push({ path: u.host + u.pathname, params: Array.from(u.searchParams.keys()).join(','), kind, ct: (ct || '').slice(0, 30), len, posts: lastIngestCount, at: new Date().toLocaleTimeString() }); } catch (e) { /* 무시 */ }
     if (netLog.length > 60) netLog.shift();
@@ -704,6 +705,11 @@
     };
 
     const scan = async () => {
+      if (scanRunning) return;
+      scanRunning = true;
+      try { await scanInner(); } finally { scanRunning = false; }
+    };
+    const scanInner = async () => {
       const d = new Date(dateInput.value + 'T00:00:00');
       if (isNaN(d)) { status.textContent = '날짜를 골라주세요.'; return; }
       GM_setValue(P + 'lastDate', dateInput.value);
@@ -1316,17 +1322,26 @@
     if (isPostPage() && !add) document.body.appendChild(el('button', { id: 'bbd-add', class: 'bbd-fab', style: 'bottom:80px;background:#555', text: '📥 이 글 담기', onclick: addCurrentToBasket }));
     if (!isPostPage() && add) add.remove();
     // 블로그 작업 중 표시 (밴드봇이 이 값을 보고 새로고침을 미룰 수 있게)
+    // 주의: 예전에는 "창이 열려 있기만 하면" 1초마다 3분씩 연장해서, 새로고침 뒤 자동 복원된 창이
+    //       아무도 안 쓰는데 30분 동안 밴드봇(자동답글)을 붙잡아 두었음 → 사람이 최근 3분 안에
+    //       창을 실제로 만졌거나 글 찾기가 돌고 있을 때만 표시함
     try {
-      if (document.getElementById('bbd-panel')) localStorage.setItem('bbd_blog_busy_until', String(Date.now() + 3 * 60000));
+      const active = document.getElementById('bbd-panel') && (scanRunning || Date.now() - lastPanelUse < 3 * 60000);
+      if (active) localStorage.setItem('bbd_blog_busy_until', String(Date.now() + 60000));
       else localStorage.removeItem('bbd_blog_busy_until');
     } catch (e) { /* 무시 */ }
   }
+  // 사람이 창을 직접 만진 시간 (자동 복원은 포함 안 함)
+  let lastPanelUse = 0;
+  ['pointerdown', 'keydown', 'input', 'wheel'].forEach((t) => document.addEventListener(t, (e) => {
+    if (e.isTrusted && e.target && e.target.closest && e.target.closest('#bbd-panel, .bbd-fab')) lastPanelUse = Date.now();
+  }, true));
 
-  // 새로고침 뒤 하던 화면으로 복원 (30분 안에 하던 작업만)
+  // 새로고침 뒤 하던 화면으로 복원 (10분 안에 하던 작업만)
   function restore() {
     const st = getState();
-    if (!st.view || !st.savedAt || Date.now() - st.savedAt > 30 * 60000) return;
-    if (st.view === 'collector') showCollector({ resumeScan: !!(st.scanning && Date.now() - st.scanning.at < 15 * 60000) });
+    if (!st.view || !st.savedAt || Date.now() - st.savedAt > 10 * 60000) return;
+    if (st.view === 'collector') showCollector({ resumeScan: !!(st.scanning && Date.now() - st.scanning.at < 5 * 60000) });
     else if (st.view === 'generating' && st.posts) generate(st.dateLabel, st.posts);
     else if (st.view === 'generating') showCollector();
     else if (st.view === 'draft' && st.draft) renderDraft(st.draft, st.posts, st.dateLabel, st.text);
